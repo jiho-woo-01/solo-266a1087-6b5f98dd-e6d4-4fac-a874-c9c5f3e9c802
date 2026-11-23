@@ -24,3 +24,7 @@ UNITS = ("m", "cm")
 # 流式读取 Parquet 的批大小：内存只与批大小有关，与文件总行数无关
 READ_BATCH_SIZE = 10_000
 PREVIEW_ROWS = 20
+
+# 并表下载最多同时读取/换算的批次数；每个读取线程的待发缓冲深度（段）
+MAX_CONCURRENT_BATCH_READS = 2
+SEGMENT_QUEUE_DEPTH = 1

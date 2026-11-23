@@ -265,10 +265,23 @@ def metric_map(version_id: int) -> dict[str, tuple[str, str]]:
 
 def official_versions_for(batch_ids: list[int]) -> list[sqlite3.Row]:
     """取这些批次当前正式版，并强制同一时点约束。"""
+    return _select_official_versions(get_db(), batch_ids)
+
+
+def official_versions_for_conn(
+    conn: sqlite3.Connection, batch_ids: list[int]
+) -> list[sqlite3.Row]:
+    """在独立连接上取正式版快照（供流式下载使用）。"""
+    return _select_official_versions(conn, batch_ids)
+
+
+def _select_official_versions(
+    conn: sqlite3.Connection, batch_ids: list[int]
+) -> list[sqlite3.Row]:
     if not batch_ids:
         raise ValidationError("请先勾选批次。")
     placeholders = ",".join("?" for _ in batch_ids)
-    rows = get_db().execute(
+    rows = conn.execute(
         f"""
         SELECT v.*, b.batch_no, b.time_point, b.id AS batch_id
           FROM versions v JOIN batches b ON b.id = v.batch_id
@@ -286,3 +299,26 @@ def official_versions_for(batch_ids: list[int]) -> list[sqlite3.Row]:
             % "、".join(sorted(time_points))
         )
     return rows
+
+
+def metric_maps_for_conn(
+    conn: sqlite3.Connection, version_ids: list[int]
+) -> dict[int, dict[str, tuple[str, str]]]:
+    """一次取齐这些版号的列对照：{version_id: {metric_key: (源列, 单位)}}。"""
+    if not version_ids:
+        return {}
+    placeholders = ",".join("?" for _ in version_ids)
+    rows = conn.execute(
+        f"""SELECT version_id, metric_key, source_column, unit
+              FROM version_metrics WHERE version_id IN ({placeholders})""",
+        version_ids,
+    ).fetchall()
+    result: dict[int, dict[str, tuple[str, str]]] = {
+        version_id: {} for version_id in version_ids
+    }
+    for row in rows:
+        result[row["version_id"]][row["metric_key"]] = (
+            row["source_column"],
+            row["unit"],
+        )
+    return result

@@ -7,12 +7,14 @@ import io
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from app.constants import OUTPUT_COLUMNS
+from app.constants import OUTPUT_COLUMNS, READ_BATCH_SIZE
 from app.parquet_tools import (
     convert_height,
     csv_chunks,
+    csv_segment_chunks,
     format_height,
     iter_output_rows,
+    iter_output_row_segments,
     preview_rows,
 )
 
@@ -84,3 +86,48 @@ def test_csv_chunks_streaming_and_header(tmp_path):
     assert rows[0]["tree_id"] == "a"
     assert rows[1]["tree_height_m"] == "2"
     assert data.startswith("﻿".encode("utf-8"))  # BOM，Excel 友好
+
+
+def test_segments_bounded_and_preserve_order_across_row_groups(tmp_path):
+    # 3 个行组、1.2 万行：每段不超过 READ_BATCH_SIZE，且跨行组顺序不变
+    n = 12_000
+    path = tmp_path / "rg.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "tid": [f"t{i}" for i in range(n)],
+                "h": [float(i) for i in range(n)],
+            }
+        ),
+        path,
+        row_group_size=4_000,
+    )
+    segments = list(
+        iter_output_row_segments(
+            str(path), "tid", {"tree_height": ("h", "m")}, "B", 1
+        )
+    )
+    assert all(len(seg) <= READ_BATCH_SIZE for seg in segments)
+    rows = [row for seg in segments for row in seg]
+    assert [r["tree_id"] for r in rows] == [f"t{i}" for i in range(n)]
+    assert rows[-1]["tree_height_m"] == "11999"  # 数值格式化去掉无效尾零
+
+
+def test_csv_segment_chunks_matches_whole_row_encoding(tmp_path):
+    path = tmp_path / "z.parquet"
+    pq.write_table(
+        pa.table({"tid": ["a", "b", "c"], "h": [1.0, None, 3.0]}), path
+    )
+    rows = list(iter_output_rows(str(path), "tid", {"tree_height": ("h", "m")}, "B", 2))
+    expected = b"".join(csv_chunks(iter(rows)))
+
+    def segments():
+        yield rows[:1]
+        yield rows[1:2]
+        yield rows[2:]
+
+    actual = b"".join(csv_segment_chunks(segments()))
+    assert actual == expected
+    # 表头只出现一次
+    text = actual.decode("utf-8-sig")
+    assert text.count("batch_no,version_no,tree_id") == 1

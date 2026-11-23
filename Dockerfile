@@ -18,6 +18,8 @@ USER appuser
 
 EXPOSE 5000
 
-# gunicorn 多 worker 下通过 SQLite WAL + 文件系统协调；线程模式足够本场景
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--threads", "4", \
-     "--timeout", "120", "wsgi:app"]
+# gunicorn 多 worker 下通过 SQLite WAL + 文件系统协调；gthread 便于并发服务
+# 流式下载（单个下载内部再各自启动至多两个读取线程）。
+# timeout 放宽到 300s，避免慢速浏览器的大 CSV 下载被 worker 超时中断。
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--worker-class", "gthread", \
+     "--workers", "2", "--threads", "4", "--timeout", "300", "wsgi:app"]

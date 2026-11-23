@@ -18,7 +18,13 @@ from flask import (
 
 from .constants import HEIGHT_METRICS, OUTPUT_COLUMNS, PREVIEW_ROWS
 from .db import close_db, init_db, standalone_connection
-from .parquet_tools import csv_chunks, iter_output_rows, preview_rows
+from .download import MergeDownloadError, MergeSource, iter_merge_segments
+from .parquet_tools import (
+    csv_chunks,
+    csv_segment_chunks,
+    iter_output_rows,
+    preview_rows,
+)
 from .services import (
     ValidationError,
     get_batch,
@@ -27,7 +33,9 @@ from .services import (
     list_batches,
     list_versions,
     metric_map,
+    metric_maps_for_conn,
     official_versions_for,
+    official_versions_for_conn,
     parse_mappings,
     publish_version,
     stage_columns,
@@ -318,55 +326,46 @@ def create_app(config: dict | None = None) -> Flask:
         except ValidationError as exc:
             abort(400, description=str(exc))
 
+        # 开始时一次性定下正式版与列对照快照：本次下载全程使用这份快照，
+        # 下载期间照常换交也不会改变正在导出的口径。
         conn = standalone_connection()
         try:
-            placeholders = ",".join("?" for _ in batch_ids)
-            versions = conn.execute(
-                f"""
-                SELECT v.*, b.batch_no, b.time_point, b.id AS batch_id
-                  FROM versions v JOIN batches b ON b.id = v.batch_id
-                 WHERE v.is_official = 1 AND b.id IN ({placeholders})
-                 ORDER BY b.batch_no
-                """,
-                batch_ids,
-            ).fetchall()
+            versions = official_versions_for_conn(conn, batch_ids)
+            mappings_by_version = metric_maps_for_conn(
+                conn, [version["id"] for version in versions]
+            )
+        except ValidationError as exc:
+            conn.close()
+            abort(400, description=str(exc))
         except Exception:
             conn.close()
             raise
-        if len(versions) != len(set(batch_ids)):
-            conn.close()
-            abort(400, description="所选批次中存在没有正式版的批次。")
-        time_points = {r["time_point"] for r in versions}
-        if len(time_points) > 1:
-            conn.close()
-            abort(400, description="勾选批次的时点不一致，并表仅限同一时点。")
+        conn.close()
 
-        def merged_rows():
-            try:
-                for version in versions:
-                    metric_rows = conn.execute(
-                        "SELECT metric_key, source_column, unit FROM version_metrics WHERE version_id = ?",
-                        (version["id"],),
-                    ).fetchall()
-                    mappings = {
-                        r["metric_key"]: (r["source_column"], r["unit"])
-                        for r in metric_rows
-                    }
-                    # 保留该批次全部样木行，逐批流式产出，内存不随总行数增长
-                    yield from iter_output_rows(
-                        version["parquet_path"],
-                        version["tree_id_column"],
-                        mappings,
-                        version["batch_no"],
-                        version["version_no"],
-                    )
-            finally:
-                conn.close()
+        sources = [
+            MergeSource(
+                path=version["parquet_path"],
+                tree_id_column=version["tree_id_column"],
+                metric_sources=mappings_by_version[version["id"]],
+                batch_no=version["batch_no"],
+                version_no=version["version_no"],
+            )
+            for version in versions
+        ]
 
         stamp = datetime.now().strftime("%Y%m%d%H%M%S")
         filename = f"merge_{versions[0]['time_point']}_{stamp}.csv"
+
+        def generate():
+            try:
+                yield from csv_segment_chunks(iter_merge_segments(sources))
+            except MergeDownloadError:
+                # 已发出的部分无法收回；记录后中断响应，客户端得到截断的 CSV
+                app.logger.exception("并表下载中断")
+                raise
+
         return Response(
-            csv_chunks(merged_rows()),
+            generate(),
             mimetype="text/csv; charset=utf-8",
             headers={
                 "Content-Disposition": (
